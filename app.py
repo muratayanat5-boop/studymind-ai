@@ -59,7 +59,7 @@ PRIORITY_ICON = {"Высокий": "🔴", "Средний": "🟡", "Низки
 
 
 # ---------- Работа с Gemini ----------
-def build_prompt(tasks, free_hours):
+def build_prompt(tasks, free_hours, my_order):
     lines = []
     for t in tasks:
         line = "- " + t["title"]
@@ -69,22 +69,31 @@ def build_prompt(tasks, free_hours):
         lines.append(line)
     tasks_text = "\n".join(lines)
 
+    order_rule = ""
+    if my_order:
+        order_rule = ("Студент сам задал порядок: выполняй задания в порядке списка. "
+                      "Если из-за этого дедлайн под угрозой, напиши об этом в поле \"warning\".")
+
     return f"""Ты — помощник студента по планированию учёбы. Сегодня {date.today().isoformat()}.
 У студента есть {free_hours} свободных часов на учёбу в день.
 
 Задания:
 {tasks_text}
 
+{order_rule}
+
 Сделай четыре вещи:
 1. Проанализируй каждое задание: определи приоритет ("Высокий", "Средний" или "Низкий") с учётом
    близости дедлайна, сложности и нужного времени; отметь, требует ли оно срочного выполнения;
-   кратко объясни решение (1 предложение).
+   кратко объясни решение (1 предложение). Если указанных часов явно мало для такой сложности,
+   скажи об этом в "warning" и предложи более реалистичное число часов.
 2. Для крупных заданий (нужно 8 и более часов или сложность 4-5) составь этапы выполнения:
-   от 3 до 6 этапов по порядку, у каждого короткое название, описание (1 предложение) и часы.
+   от 3 до 6 этапов по порядку, у каждого конкретное название, описание (2-3 предложения:
+   что именно сделать и какой должен получиться результат) и часы.
    Сумма часов этапов должна равняться часам задания. Для остальных заданий этапы не нужны.
 3. Составь расписание по дням, начиная с сегодняшней даты. В каждый день не больше {free_hours} часов.
-   Каждое задание должно быть полностью выполнено до своего дедлайна. Для крупных заданий
-   указывай в поле "stage" название этапа, для остальных оставь пустую строку.
+   Каждое задание должно получить все свои часы до дедлайна, не сокращай их.
+   Для крупных заданий указывай в поле "stage" название этапа, для остальных оставь пустую строку.
    Если времени не хватает, всё равно распредели как можно лучше и опиши проблему в поле "warning".
 4. Дай 3-5 коротких практических советов именно по этим заданиям. Если видишь риск перегрузки,
    прямо предупреди об этом и предложи, как изменить расписание.
@@ -107,14 +116,30 @@ def build_prompt(tasks, free_hours):
 }}"""
 
 
-def ask_gemini(tasks, free_hours):
+def friendly_error(text):
+    """Переводит техническую ошибку в понятное сообщение."""
+    low = text.lower()
+    if "api-ключ" in low or "api key" in low or "api_key" in low or "permission_denied" in low:
+        return "Проблема с API-ключом. Сообщите администратору приложения."
+    if "429" in low or "resource_exhausted" in low:
+        return "Превышен лимит запросов. Подождите немного и нажмите кнопку ещё раз."
+    if "timeout" in low or "timed out" in low or "connect" in low:
+        return "Нет связи с ИИ. Проверьте интернет и попробуйте ещё раз."
+    if "503" in low or "unavailable" in low:
+        return "Сервис ИИ сейчас перегружен. Попробуйте через несколько минут."
+    if "неверном формате" in low:
+        return "ИИ вернул некорректный ответ. Нажмите кнопку ещё раз."
+    return "Что-то пошло не так. Попробуйте ещё раз позже."
+
+
+def ask_gemini(tasks, free_hours, my_order):
     """Пробует основную модель, при сбое запасную. Возвращает (план, название модели)."""
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("API-ключ Gemini не найден в секретах приложения.")
 
     client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=60000))
-    prompt = build_prompt(tasks, free_hours)
+    prompt = build_prompt(tasks, free_hours, my_order)
 
     errors = []
     for model in [MODEL, BACKUP_MODEL]:
@@ -138,6 +163,7 @@ st.caption("Умный помощник студента: планирует у�
 if st.sidebar.button("Выйти"):
     st.session_state.auth = False
     st.rerun()
+st.info("Как пользоваться: 1) добавьте задания; 2) укажите свободные часы; 3) нажмите «Создать учебный план».")
 st.divider()
 
 left, right = st.columns([1, 1.4], gap="large")
@@ -147,12 +173,16 @@ with left:
     st.subheader("➕ Добавить задание")
     with st.form("task_form", clear_on_submit=True):
         title = st.text_input("Название задания", placeholder="Например: Курсовая по базам данных")
-        deadline = st.date_input("Дедлайн", value=date.today() + timedelta(days=7), min_value=date.today())
+        deadline = st.date_input("Дедлайн", value=date.today() + timedelta(days=7), min_value=date.today(),
+                                 help="Последний день, когда нужно сдать задание")
         difficulty = st.select_slider(
-            "Сложность", options=[1, 2, 3, 4, 5], value=3, format_func=lambda x: DIFFICULTY[x]
+            "Сложность", options=[1, 2, 3, 4, 5], value=3, format_func=lambda x: DIFFICULTY[x],
+            help="Насколько трудным вам кажется задание"
         )
-        hours = st.number_input("Примерно часов на выполнение", min_value=1, max_value=200, value=5)
-        submitted = st.form_submit_button("Добавить в список", use_container_width=True)
+        hours = st.number_input("Примерно часов на выполнение", min_value=1, max_value=200, value=5,
+                                help="Всего часов на всё задание, а не в день")
+        submitted = st.form_submit_button("Добавить в список", use_container_width=True,
+                                          help="Сохраняет задание в список справа")
 
     if submitted:
         if not title.strip():
@@ -171,6 +201,7 @@ with left:
 # ---------- Правая колонка: список и кнопка ----------
 with right:
     st.subheader("📋 Мои задания")
+    my_order = False
     if not st.session_state.tasks:
         st.info("Пока нет заданий. Добавьте первое через форму слева.")
     else:
@@ -181,33 +212,42 @@ with right:
             caption = "📅 до " + date_str + " (осталось дней: " + str(days_left) + ")"
             caption += " · 🎯 " + diff_str
             caption += " · ⏱ " + str(t["hours"]) + " ч"
-            c1, c2 = st.columns([5, 1])
+            c1, c2, c3 = st.columns([5, 1, 1])
             with c1:
-                st.markdown("**" + t["title"] + "**")
+                st.markdown("**" + str(i + 1) + ". " + t["title"] + "**")
                 st.caption(caption)
             with c2:
+                if st.button("⬆️", key="up_" + str(i), help="Поднять задание выше", disabled=i == 0):
+                    tasks = st.session_state.tasks
+                    tasks[i - 1], tasks[i] = tasks[i], tasks[i - 1]
+                    st.session_state.plan = None
+                    st.rerun()
+            with c3:
                 if st.button("🗑", key="del_" + str(i), help="Удалить задание"):
                     st.session_state.tasks.pop(i)
                     st.session_state.plan = None
                     st.rerun()
         total = sum(t["hours"] for t in st.session_state.tasks)
         st.markdown("**Всего часов работы: " + str(total) + "**")
+        my_order = st.checkbox("Планировать в моём порядке",
+                               help="Измените порядок стрелками ⬆️ и поставьте галочку")
 
     st.divider()
-    if st.button("✨ Создать учебный план", type="primary", use_container_width=True):
+    if st.button("✨ Создать учебный план", type="primary", use_container_width=True,
+                 help="ИИ расставит приоритеты и составит расписание"):
         if not st.session_state.tasks:
             st.warning("Сначала добавьте хотя бы одно задание.")
         else:
             with st.spinner("Gemini анализирует ваши задания..."):
                 try:
-                    plan_data, used = ask_gemini(st.session_state.tasks, free_hours)
+                    plan_data, used = ask_gemini(st.session_state.tasks, free_hours, my_order)
                     st.session_state.plan = plan_data
                     st.session_state.model_used = used
                 except Exception as e:
                     st.session_state.plan = None
-                    msg = "❌ Не удалось получить ответ от Gemini API. Анализ и расписание НЕ созданы."
-                    msg += "\n\nПричина: " + str(e)[:400]
-                    st.error(msg)
+                    st.error("❌ План не создан. " + friendly_error(str(e)))
+                    with st.expander("Технические подробности"):
+                        st.code(str(e)[:400])
 
 # ---------- Результат ----------
 plan = st.session_state.plan
