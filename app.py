@@ -1,7 +1,7 @@
 import os
 import json
 import hmac
-from datetime import date, timedelta, datetime
+from datetime import date, time, timedelta, datetime
 
 import streamlit as st
 from google import genai
@@ -58,8 +58,20 @@ DIFFICULTY = {1: "Очень лёгкое", 2: "Лёгкое", 3: "Средне�
 PRIORITY_ICON = {"Высокий": "🔴", "Средний": "🟡", "Низкий": "🟢"}
 
 
+# ---------- Свободное время ----------
+def hours_between(window):
+    start, end = window
+    minutes = (end.hour * 60 + end.minute) - (start.hour * 60 + start.minute)
+    return max(minutes / 60, 0)
+
+
+def day_window(day, windows):
+    """Суббота и воскресенье — выходные, остальные дни — будни."""
+    return windows["weekend"] if day.weekday() >= 5 else windows["weekday"]
+
+
 # ---------- Работа с Gemini ----------
-def build_prompt(tasks, free_hours, my_order):
+def build_prompt(tasks, windows, my_order):
     lines = []
     for t in tasks:
         line = "- " + t["title"]
@@ -68,6 +80,16 @@ def build_prompt(tasks, free_hours, my_order):
         line += " | нужно часов: " + str(t["hours"])
         lines.append(line)
     tasks_text = "\n".join(lines)
+    weekday_hours = hours_between(windows["weekday"])
+    weekend_hours = hours_between(windows["weekend"])
+
+    days = []
+    last = max(t["deadline"] for t in tasks)
+    day = date.today()
+    while day <= last and len(days) < 60:
+        days.append(day.isoformat() + ": " + format(hours_between(day_window(day, windows)), "g") + " ч")
+        day += timedelta(days=1)
+    days_text = "; ".join(days)
 
     order_rule = ""
     if my_order:
@@ -75,7 +97,8 @@ def build_prompt(tasks, free_hours, my_order):
                       "Если из-за этого дедлайн под угрозой, напиши об этом в поле \"warning\".")
 
     return f"""Ты — помощник студента по планированию учёбы. Сегодня {date.today().isoformat()}.
-У студента есть {free_hours} свободных часов на учёбу в день.
+Свободное время: в будни {weekday_hours:g} ч, в выходные {weekend_hours:g} ч в день.
+Лимит по датам: {days_text}.
 
 Задания:
 {tasks_text}
@@ -91,7 +114,7 @@ def build_prompt(tasks, free_hours, my_order):
    от 3 до 6 этапов по порядку, у каждого конкретное название, описание (2-3 предложения:
    что именно сделать и какой должен получиться результат) и часы.
    Сумма часов этапов должна равняться часам задания. Для остальных заданий этапы не нужны.
-3. Составь расписание по дням, начиная с сегодняшней даты. В каждый день не больше {free_hours} часов.
+3. Составь расписание по дням, начиная с сегодняшней даты. В каждый день не больше лимита этой даты.
    Каждое задание должно получить все свои часы до дедлайна, не сокращай их.
    Для крупных заданий указывай в поле "stage" название этапа, для остальных оставь пустую строку.
    Если времени не хватает, всё равно распредели как можно лучше и опиши проблему в поле "warning".
@@ -132,14 +155,14 @@ def friendly_error(text):
     return "Что-то пошло не так. Попробуйте ещё раз позже."
 
 
-def ask_gemini(tasks, free_hours, my_order):
+def ask_gemini(tasks, windows, my_order):
     """Пробует основную модель, при сбое запасную. Возвращает (план, название модели)."""
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("API-ключ Gemini не найден в секретах приложения.")
 
     client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=60000))
-    prompt = build_prompt(tasks, free_hours, my_order)
+    prompt = build_prompt(tasks, windows, my_order)
 
     errors = []
     for model in [MODEL, BACKUP_MODEL]:
@@ -163,7 +186,7 @@ st.caption("Умный помощник студента: планирует у�
 if st.sidebar.button("Выйти"):
     st.session_state.auth = False
     st.rerun()
-st.info("Как пользоваться: 1) добавьте задания; 2) укажите свободные часы; 3) нажмите «Создать учебный план».")
+st.info("Как пользоваться: 1) добавьте задания; 2) укажите свободное время; 3) нажмите «Создать учебный план».")
 st.divider()
 
 left, right = st.columns([1, 1.4], gap="large")
@@ -195,8 +218,19 @@ with left:
             st.rerun()
 
     st.subheader("⏰ Ваше время")
-    free_hours = st.number_input("Сколько часов в день вы можете уделять учёбе?",
-                                 min_value=1.0, max_value=16.0, value=3.0, step=0.5)
+    st.markdown("**Будни (понедельник – пятница)**")
+    w1, w2 = st.columns(2)
+    weekday_start = w1.time_input("С", value=time(17, 0), key="wd_start")
+    weekday_end = w2.time_input("До", value=time(21, 0), key="wd_end")
+    st.markdown("**Выходные (суббота и воскресенье)**")
+    h1, h2 = st.columns(2)
+    weekend_start = h1.time_input("С", value=time(10, 0), key="we_start")
+    weekend_end = h2.time_input("До", value=time(18, 0), key="we_end")
+    windows = {"weekday": (weekday_start, weekday_end), "weekend": (weekend_start, weekend_end)}
+    # если время изменили, старый план больше не подходит
+    if st.session_state.get("windows") != windows:
+        st.session_state.windows = windows
+        st.session_state.plan = None
 
 # ---------- Правая колонка: список и кнопка ----------
 with right:
@@ -237,10 +271,12 @@ with right:
                  help="ИИ расставит приоритеты и составит расписание"):
         if not st.session_state.tasks:
             st.warning("Сначала добавьте хотя бы одно задание.")
+        elif hours_between(windows["weekday"]) == 0 or hours_between(windows["weekend"]) == 0:
+            st.warning("Время «До» должно быть позже времени «С».")
         else:
             with st.spinner("Gemini анализирует ваши задания..."):
                 try:
-                    plan_data, used = ask_gemini(st.session_state.tasks, free_hours, my_order)
+                    plan_data, used = ask_gemini(st.session_state.tasks, windows, my_order)
                     st.session_state.plan = plan_data
                     st.session_state.model_used = used
                 except Exception as e:
@@ -280,20 +316,29 @@ if plan:
     st.subheader("📆 Расписание по дням")
     for day in sorted(plan.get("schedule", []), key=lambda d: d.get("date", "")):
         try:
-            label = datetime.strptime(day["date"], "%Y-%m-%d").strftime("%d.%m.%Y")
+            day_date = datetime.strptime(day["date"], "%Y-%m-%d").date()
         except Exception:
-            label = day.get("date", "?")
+            st.warning("ИИ вернул неверную дату. Создайте план ещё раз.")
+            continue
+        window = day_window(day_date, windows)
+        limit = hours_between(window)
+        current = datetime.combine(day_date, window[0])
         day_total = sum(float(it.get("hours", 0)) for it in day.get("items", []))
+        label = day_date.strftime("%d.%m.%Y")
+        if day_date.weekday() >= 5:
+            label += " (выходной)"
         with st.expander(label + " — " + format(day_total, "g") + " ч", expanded=True):
             for it in day.get("items", []):
-                line = "- " + str(it.get("title"))
+                finish = current + timedelta(hours=float(it.get("hours", 0)))
+                line = "- 🕒 **" + current.strftime("%H:%M") + "–" + finish.strftime("%H:%M") + "** · "
+                line += str(it.get("title"))
                 if it.get("stage"):
                     line += " (" + str(it.get("stage")) + ")"
-                line += " — **" + str(it.get("hours")) + " ч**"
                 st.markdown(line)
-            if day_total > free_hours + 0.01:
-                st.error("ИИ запланировал " + format(day_total, "g") + " ч, это больше ваших "
-                         + format(free_hours, "g") + " ч в день.")
+                current = finish
+            if day_total > limit + 0.01:
+                st.error("ИИ запланировал " + format(day_total, "g") + " ч, это больше вашего свободного времени ("
+                         + format(limit, "g") + " ч).")
 
     if plan.get("recommendations"):
         st.subheader("💡 Рекомендации ИИ")
